@@ -129,6 +129,7 @@
         <div class="w-full flex justify-center">
           <app-google-login-button
             [disabled]="isInitializing() || isSubmitting()"
+            [useNativeButton]="true"
             [label]="'Iniciar sesión con Google'"
             (loginClick)="onGoogleLogin()"
             data-testid="btn-google-login"

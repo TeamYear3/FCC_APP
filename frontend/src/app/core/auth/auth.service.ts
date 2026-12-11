@@ -1,7 +1,7 @@
-import { Injectable, inject, signal } from '@angular/core';
+import { Injectable, NgZone, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Router } from '@angular/router';
-import { BehaviorSubject, Observable } from 'rxjs';
+import { BehaviorSubject, Observable, firstValueFrom } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { environment } from '../../../environments/environment';
 
@@ -59,6 +59,8 @@ export class AuthService {
   private readonly scriptUrl = 'https://accounts.google.com/gsi/client';
   private scriptLoaded = false;
   private scriptLoadingPromise: Promise<void> | null = null;
+  private googleInitPromise: Promise<void> | null = null;
+  private resolvedGoogleClientId: string | null = null;
 
   private readonly idTokenSubject = new BehaviorSubject<string | null>(this.getStoredToken());
   readonly idToken$: Observable<string | null> = this.idTokenSubject.asObservable();
@@ -69,6 +71,7 @@ export class AuthService {
 
   private readonly http = inject(HttpClient);
   private readonly router = inject(Router);
+  private readonly ngZone = inject(NgZone);
 
   constructor() {
     // Al instanciar, verificamos si ya existe un token en memoria/localStorage para sincronizar el rol
@@ -86,7 +89,46 @@ export class AuthService {
   }
 
   /**
-   * Inicializa el SDK de Google Identity Services consumiendo las variables de entorno.
+   * Resuelve el Google OAuth Client ID priorizando window.__env, environment y luego
+   * el endpoint backend GET /api/auth/google/config/ como única fuente de verdad (.env).
+   */
+  private async resolveGoogleClientId(): Promise<string> {
+    const windowClientId = String(
+      (typeof window !== 'undefined' && (window as any).__env?.GOOGLE_CLIENT_ID) || ''
+    ).trim();
+    if (windowClientId) {
+      this.resolvedGoogleClientId = windowClientId;
+      return windowClientId;
+    }
+
+    const envClientId = (environment.googleClientId || '').trim();
+    if (envClientId) {
+      this.resolvedGoogleClientId = envClientId;
+      return envClientId;
+    }
+
+    if (this.resolvedGoogleClientId !== null) {
+      return this.resolvedGoogleClientId;
+    }
+
+    try {
+      const config = await firstValueFrom(
+        this.http.get<{ client_id?: string; configured?: boolean }>(
+          `${environment.apiUrl}/auth/google/config/`
+        )
+      );
+      const backendClientId = (config?.client_id || '').trim();
+      this.resolvedGoogleClientId = backendClientId;
+      return backendClientId;
+    } catch (err) {
+      console.warn('No se pudo obtener la configuración de Google OAuth desde el backend:', err);
+      return '';
+    }
+  }
+
+  /**
+   * Inicializa el SDK de Google Identity Services consumiendo las variables de entorno
+   * o la configuración pública provista por el backend.
    * Garantiza idempotencia: si ya está inicializado, no repite la inicialización.
    */
   initializeGoogleAuth(): Promise<void> {
@@ -94,34 +136,43 @@ export class AuthService {
       return Promise.resolve();
     }
 
-    return this.loadGoogleScript().then(() => {
-      if (this.isSdkInitialized()) {
-        return;
-      }
+    if (this.googleInitPromise) {
+      return this.googleInitPromise;
+    }
 
-      if (typeof window !== 'undefined' && window.google?.accounts?.id) {
-        const clientId =
-          (typeof window !== 'undefined' && (window as any).__env?.GOOGLE_CLIENT_ID) ||
-          environment.googleClientId ||
-          '';
-
-        if (!clientId) {
-          console.warn('Google Client ID no configurado en este entorno.');
+    this.googleInitPromise = this.loadGoogleScript()
+      .then(async () => {
+        if (this.isSdkInitialized()) {
           return;
         }
 
-        window.google.accounts.id.initialize({
-          client_id: clientId,
-          callback: (response: GoogleCredentialResponse) => this.handleCredentialResponse(response),
-          auto_select: false,
-          cancel_on_tap_outside: true
-        });
+        if (typeof window !== 'undefined' && window.google?.accounts?.id) {
+          const clientId = await this.resolveGoogleClientId();
 
-        this.isSdkInitialized.set(true);
-      } else {
-        throw new Error('Google Identity Services SDK no disponible en window.google');
-      }
-    });
+          if (!clientId) {
+            console.warn('Google Client ID no configurado en este entorno.');
+            return;
+          }
+
+          window.google.accounts.id.initialize({
+            client_id: clientId,
+            callback: (response: GoogleCredentialResponse) => {
+              this.ngZone.run(() => this.handleCredentialResponse(response));
+            },
+            auto_select: false,
+            cancel_on_tap_outside: true
+          });
+
+          this.isSdkInitialized.set(true);
+        } else {
+          throw new Error('Google Identity Services SDK no disponible en window.google');
+        }
+      })
+      .finally(() => {
+        this.googleInitPromise = null;
+      });
+
+    return this.googleInitPromise;
   }
 
   /**
@@ -336,7 +387,7 @@ export class AuthService {
           this.setToken(res.access);
           const role = this.getUserRole() || 'cliente';
           if (role === 'admin') {
-            this.router.navigate(['/admin']);
+            this.router.navigate(['/admin/dashboard']);
           } else if (role === 'tecnico') {
             this.router.navigate(['/ordenes']);
           } else {
@@ -401,14 +452,28 @@ export class AuthService {
   }
 
   /**
-   * Despliega el flujo OAuth de Google presionado desde la acción del botón.
+   * Despliega el flujo OAuth de Google presionado desde la acción del botón fallback.
    */
   loginWithGoogle(): void {
+    this.authErrorSignal.set(null);
     if (!this.isSdkInitialized()) {
       console.warn('Intentando inicializar Google SDK antes de desplegar el prompt...');
-      this.initializeGoogleAuth().then(() => this.promptGoogleLogin()).catch(err => {
-        console.error('Falló la inicialización al presionar login:', err);
-      });
+      this.initializeGoogleAuth()
+        .then(() => {
+          if (!this.isSdkInitialized()) {
+            this.authErrorSignal.set(
+              'El inicio de sesión con Google no está configurado en este entorno.'
+            );
+            return;
+          }
+          this.promptGoogleLogin();
+        })
+        .catch(err => {
+          console.error('Falló la inicialización al presionar login:', err);
+          this.authErrorSignal.set(
+            'No se pudo inicializar el servicio de autenticación con Google.'
+          );
+        });
       return;
     }
     this.promptGoogleLogin();
@@ -418,29 +483,50 @@ export class AuthService {
     if (typeof window !== 'undefined' && window.google?.accounts?.id) {
       window.google.accounts.id.prompt((notification: unknown) => {
         const promptNotif = notification as GooglePromptNotification;
-        if (promptNotif?.isNotDisplayed?.() || promptNotif?.isSkippedMoment?.()) {
-          console.warn('Google prompt no desplegado o cerrado por el usuario:', promptNotif?.getNotDisplayedReason?.());
+        if (promptNotif?.isNotDisplayed?.()) {
+          const reason = promptNotif?.getNotDisplayedReason?.() || 'desconocido';
+          console.warn('Google prompt no desplegado:', reason);
+          this.ngZone.run(() => {
+            this.authErrorSignal.set(
+              'No se pudo abrir la ventana de Google. Verifica que tu navegador permita ventanas emergentes o utiliza el botón oficial de Google.'
+            );
+          });
+        } else if (promptNotif?.isSkippedMoment?.()) {
+          console.warn('Google prompt omitido por el usuario.');
         }
       });
     }
   }
 
   /**
-   * Permite renderizar opcionalmente un botón nativo de Google o enlazar con contenedores externos.
+   * Renderiza el botón oficial nativo de Google Identity Services en el contenedor provisto.
+   * Retorna true si el botón se montó correctamente, o false si el SDK no está disponible/configurado.
    */
-  renderButton(element: HTMLElement, options: Record<string, unknown> = { theme: 'outline', size: 'large', shape: 'pill', width: 320 }): void {
-    if (this.isSdkInitialized()) {
-      if (typeof window !== 'undefined' && window.google?.accounts?.id) {
-        window.google.accounts.id.renderButton(element, options);
+  async renderButton(
+    element: HTMLElement,
+    options: Record<string, unknown> = {
+      type: 'standard',
+      theme: 'filled_black',
+      size: 'large',
+      shape: 'pill',
+      text: 'signin_with',
+      locale: 'es',
+      width: 320,
+    }
+  ): Promise<boolean> {
+    try {
+      if (!this.isSdkInitialized()) {
+        await this.initializeGoogleAuth();
       }
-    } else {
-      this.initializeGoogleAuth().then(() => {
-        if (typeof window !== 'undefined' && window.google?.accounts?.id) {
-          window.google.accounts.id.renderButton(element, options);
-        }
-      }).catch(err => {
-        console.warn('No se pudo inicializar Google SDK para renderButton:', err);
-      });
+      if (this.isSdkInitialized() && typeof window !== 'undefined' && window.google?.accounts?.id) {
+        element.innerHTML = '';
+        window.google.accounts.id.renderButton(element, options);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      console.warn('No se pudo inicializar Google SDK para renderButton:', err);
+      return false;
     }
   }
 
