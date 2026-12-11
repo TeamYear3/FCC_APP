@@ -116,24 +116,86 @@ class GoogleAuthViewTest(APITestCase):
         self.assertIn("refresh", response.data)
 
     @patch('google.oauth2.id_token.verify_oauth2_token')
-    def test_login_google_exitoso_registro_usuario_nuevo(self, mock_verify):
+    def test_login_google_desconocido_requiere_verificacion_dni(self, mock_verify):
         mock_verify.return_value = {
             "email": "nuevo_oauth@ejemplo.com",
             "given_name": "Nuevo",
-            "family_name": "OAuth"
+            "family_name": "OAuth",
+            "email_verified": True,
         }
 
         response = self.client.post(self.url, {"id_token": "new_token_123"})
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.data["code"], "dni_verification_required")
+        self.assertEqual(response.data["email"], "nuevo_oauth@ejemplo.com")
+        self.assertFalse(User.objects.filter(email="nuevo_oauth@ejemplo.com").exists())
+
+    @patch('google.oauth2.id_token.verify_oauth2_token')
+    def test_login_google_exitoso_con_dni_cliente_precargado(self, mock_verify):
+        from clientes.models import Cliente
+
+        cliente = Cliente.objects.create(
+            nombre="Laura",
+            apellido="Gómez",
+            tipo_documento="DNI",
+            dni_cuit="34555666",
+            condicion_iva="CF",
+        )
+        mock_verify.return_value = {
+            "email": "laura.google@gmail.com",
+            "given_name": "Laura",
+            "family_name": "Gómez",
+            "sub": "google_sub_laura_1",
+            "email_verified": True,
+        }
+
+        response = self.client.post(
+            self.url,
+            {"id_token": "new_token_laura", "dni_cuit": "34.555.666"},
+            format="json",
+        )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn("access", response.data)
         self.assertIn("refresh", response.data)
 
-        # Verificar creación del usuario en base de datos
-        user = User.objects.get(email="nuevo_oauth@ejemplo.com")
-        self.assertEqual(user.nombre, "Nuevo")
-        self.assertEqual(user.apellido, "OAuth")
+        user = User.objects.get(email="laura.google@gmail.com")
+        self.assertEqual(user.nombre, "Laura")
+        self.assertEqual(user.apellido, "Gómez")
         self.assertEqual(user.rol, "cliente")
         self.assertFalse(user.has_usable_password())
+
+        cliente.refresh_from_db()
+        self.assertEqual(cliente.usuario, user)
+        self.assertEqual(cliente.email, "laura.google@gmail.com")
+
+    @patch('google.oauth2.id_token.verify_oauth2_token')
+    def test_login_google_falla_si_email_no_coincide_con_precargado(self, mock_verify):
+        from clientes.models import Cliente
+
+        Cliente.objects.create(
+            nombre="Martín",
+            apellido="Silva",
+            email="martin.real@gmail.com",
+            tipo_documento="DNI",
+            dni_cuit="33111222",
+            condicion_iva="CF",
+        )
+        mock_verify.return_value = {
+            "email": "otro.correo@gmail.com",
+            "given_name": "Otro",
+            "family_name": "Usuario",
+            "sub": "google_sub_otro",
+            "email_verified": True,
+        }
+
+        response = self.client.post(
+            self.url,
+            {"id_token": "token_otro", "dni_cuit": "33111222"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.data["code"], "email_mismatch")
+        self.assertFalse(User.objects.filter(email="otro.correo@gmail.com").exists())
 
     @patch('google.oauth2.id_token.verify_oauth2_token')
     def test_login_google_fallido_cuenta_local_existente(self, mock_verify):
@@ -193,6 +255,73 @@ class GoogleAuthViewTest(APITestCase):
         self.assertEqual(access_payload["email"], "vinculado@ejemplo.com")
         self.assertEqual(access_payload["nombre"], "Vinculado")
         self.assertEqual(access_payload["apellido"], "User")
+
+
+class VerificarDniViewTest(APITestCase):
+    def setUp(self):
+        from clientes.models import Cliente
+        self.Cliente = Cliente
+        self.url = reverse('verificar-dni')
+
+    def test_verificar_dni_cliente_disponible_retorna_datos_y_email_enmascarado(self):
+        self.Cliente.objects.create(
+            nombre="Sofía",
+            apellido="López",
+            email="sofia.lopez@gmail.com",
+            tipo_documento="DNI",
+            dni_cuit="36123456",
+            condicion_iva="CF",
+        )
+        response = self.client.post(self.url, {"dni_cuit": "36.123.456"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["dni_cuit"], "36123456")
+        self.assertEqual(response.data["nombre"], "Sofía")
+        self.assertEqual(response.data["apellido"], "López")
+        self.assertTrue(response.data["tiene_email_precargado"])
+        self.assertEqual(response.data["email_enmascarado"], "so***z@gmail.com")
+
+    def test_verificar_cuit_cliente_disponible_normaliza_formato(self):
+        self.Cliente.objects.create(
+            nombre="Taller",
+            apellido="Norte",
+            tipo_documento="CUIT",
+            dni_cuit="20-30123456-7",
+            condicion_iva="RI",
+        )
+        response = self.client.post(self.url, {"dni_cuit": "20301234567"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["dni_cuit"], "20-30123456-7")
+        self.assertFalse(response.data["tiene_email_precargado"])
+        self.assertEqual(response.data["email_enmascarado"], "")
+
+    def test_verificar_dni_inexistente_retorna_404(self):
+        response = self.client.post(self.url, {"dni_cuit": "99888777"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data["code"], "client_not_found")
+
+    def test_verificar_dni_ya_registrado_retorna_409(self):
+        user = User.objects.create_user(
+            email="ya_activo@ejemplo.com",
+            nombre="Activo",
+            apellido="Cliente",
+            password="SecurePassword123!",
+        )
+        self.Cliente.objects.create(
+            usuario=user,
+            nombre="Activo",
+            apellido="Cliente",
+            tipo_documento="DNI",
+            dni_cuit="31222333",
+            condicion_iva="CF",
+        )
+        response = self.client.post(self.url, {"dni_cuit": "31222333"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(response.data["code"], "already_registered")
+
+    def test_verificar_dni_formato_invalido_retorna_400(self):
+        response = self.client.post(self.url, {"dni_cuit": "123"}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("dni_cuit", response.data)
 
 
 class GoogleAuthConfigViewTest(APITestCase):
@@ -672,7 +801,17 @@ class AuthTradicionalTest(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
 
     def test_registro_exitoso(self):
+        from clientes.models import Cliente
+
+        cliente = Cliente.objects.create(
+            nombre="Esteban",
+            apellido="Quito",
+            tipo_documento="DNI",
+            dni_cuit="32444555",
+            condicion_iva="CF",
+        )
         data = {
+            "dni_cuit": "32444555",
             "email": "nuevo_usuario@ejemplo.com",
             "nombre": "Esteban",
             "apellido": "Quito",
@@ -684,15 +823,60 @@ class AuthTradicionalTest(APITestCase):
         self.assertEqual(response.data["usuario"]["email"], "nuevo_usuario@ejemplo.com")
         self.assertEqual(response.data["usuario"]["rol"], "cliente")
 
-        # Verificar existencia en BD
-        user_exists = User.objects.filter(email="nuevo_usuario@ejemplo.com").exists()
-        self.assertTrue(user_exists)
+        # Verificar existencia en BD y vinculación con cliente precargado
+        user = User.objects.get(email="nuevo_usuario@ejemplo.com")
+        cliente.refresh_from_db()
+        self.assertEqual(cliente.usuario, user)
+        self.assertEqual(cliente.email, "nuevo_usuario@ejemplo.com")
 
     def test_registro_email_duplicado_falla(self):
+        from clientes.models import Cliente
+
+        Cliente.objects.create(
+            nombre="Juanito",
+            apellido="Pérez",
+            tipo_documento="DNI",
+            dni_cuit="32999888",
+            condicion_iva="CF",
+        )
         data = {
+            "dni_cuit": "32999888",
             "email": "test_auth@ejemplo.com", # Ya existe
             "nombre": "Juanito",
             "apellido": "Pérez",
+            "password": "somePassword123!"
+        }
+        response = self.client.post(self.registro_url, data)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", response.data)
+
+    def test_registro_sin_cliente_precargado_falla(self):
+        data = {
+            "dni_cuit": "40111222",
+            "email": "no_precargado@ejemplo.com",
+            "nombre": "Desconocido",
+            "apellido": "Total",
+            "password": "somePassword123!"
+        }
+        response = self.client.post(self.registro_url, data)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("dni_cuit", response.data)
+        self.assertFalse(User.objects.filter(email="no_precargado@ejemplo.com").exists())
+
+    def test_registro_email_no_coincide_con_precargado_falla(self):
+        from clientes.models import Cliente
+
+        Cliente.objects.create(
+            nombre="Clara",
+            apellido="Mendez",
+            email="clara.taller@ejemplo.com",
+            tipo_documento="DNI",
+            dni_cuit="35777888",
+            condicion_iva="CF",
+        )
+        data = {
+            "dni_cuit": "35777888",
+            "email": "clara.distinto@ejemplo.com",
             "password": "somePassword123!"
         }
         response = self.client.post(self.registro_url, data)
@@ -999,8 +1183,9 @@ class VinculacionAutomaticaUsuarioClienteTest(APITestCase):
         )
         self.assertIsNone(cliente_preexistente.usuario)
 
-        # 2. El cliente se registra por la web con el mismo email
+        # 2. El cliente se registra por la web con su DNI y el mismo email
         payload = {
+            "dni_cuit": "35123456",
             "email": "carlos.gomez@ejemplo.com",
             "nombre": "Carlos",
             "apellido": "Gómez",
@@ -1044,24 +1229,20 @@ class VinculacionAutomaticaUsuarioClienteTest(APITestCase):
         self.assertEqual(cliente_preexistente.usuario.email, "lucia.martinez@gmail.com")
         self.assertEqual(cliente_preexistente.usuario.google_id, "google-sub-id-lucia-123")
 
-    def test_registro_usuario_crea_nueva_ficha_cliente_si_no_existe_previa(self):
-        # Registro de un usuario completamente nuevo sin historial en el taller
+    def test_registro_rechaza_usuario_sin_ficha_cliente_precargada(self):
+        # TK254: Registro de un usuario sin ficha previa cargada por el administrador debe rechazarse
         payload = {
+            "dni_cuit": "41999888",
             "email": "usuario.nuevo@ejemplo.com",
             "nombre": "Mariana",
             "apellido": "Ríos",
             "password": "PasswordNuevo123*"
         }
         res = self.client.post(self.registro_url, payload, format="json")
-        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
-
-        user = User.objects.get(email="usuario.nuevo@ejemplo.com")
-        self.assertTrue(hasattr(user, "cliente_perfil"))
-        self.assertIsNotNone(user.cliente_perfil)
-        self.assertEqual(user.cliente_perfil.nombre, "Mariana")
-        self.assertEqual(user.cliente_perfil.apellido, "Ríos")
-        self.assertEqual(user.cliente_perfil.email, "usuario.nuevo@ejemplo.com")
-        self.assertTrue(len(user.cliente_perfil.dni_cuit) >= 7)
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("dni_cuit", res.data)
+        self.assertFalse(User.objects.filter(email="usuario.nuevo@ejemplo.com").exists())
+        self.assertFalse(self.Cliente.objects.filter(dni_cuit="41999888").exists())
 
     def test_registro_no_sobreescribe_cliente_ya_vinculado_a_otro_usuario(self):
         # 1. Usuario original ya vinculado a su cliente

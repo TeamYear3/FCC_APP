@@ -2,7 +2,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { AutenticacionComponent } from './autenticacion.component';
 import { AuthService } from '../../core/auth/auth.service';
-import { provideRouter } from '@angular/router';
+import { provideRouter, Router } from '@angular/router';
 import { of, throwError } from 'rxjs';
 import { vi } from 'vitest';
 
@@ -15,8 +15,12 @@ describe('AutenticacionComponent', () => {
     renderButton: ReturnType<typeof vi.fn>;
     idToken$: unknown;
     authErrorSignal: unknown;
+    pendingGoogleDniSignal: ReturnType<typeof signal<{ email: string; idToken: string } | null>>;
     login: ReturnType<typeof vi.fn>;
+    verificarDni: ReturnType<typeof vi.fn>;
     registro: ReturnType<typeof vi.fn>;
+    completarGoogleConDni: ReturnType<typeof vi.fn>;
+    cancelarGoogleDni: ReturnType<typeof vi.fn>;
     requestPasswordReset: ReturnType<typeof vi.fn>;
     confirmPasswordReset: ReturnType<typeof vi.fn>;
     getUserRole: ReturnType<typeof vi.fn>;
@@ -31,8 +35,21 @@ describe('AutenticacionComponent', () => {
       renderButton: vi.fn().mockResolvedValue(true),
       idToken$: of('mock-id-token'),
       authErrorSignal: signal<string | null>(null),
+      pendingGoogleDniSignal: signal<{ email: string; idToken: string } | null>(null),
       login: vi.fn(),
+      verificarDni: vi.fn().mockReturnValue(
+        of({
+          dni_cuit: '35123456',
+          tipo_documento: 'DNI',
+          nombre: 'Juan',
+          apellido: 'Perez',
+          tiene_email_precargado: false,
+          email_enmascarado: '',
+        })
+      ),
       registro: vi.fn(),
+      completarGoogleConDni: vi.fn(),
+      cancelarGoogleDni: vi.fn(),
       requestPasswordReset: vi.fn(),
       confirmPasswordReset: vi.fn(),
       getUserRole: vi.fn().mockReturnValue('cliente'),
@@ -85,6 +102,8 @@ describe('AutenticacionComponent', () => {
 
     it('should toggle register password and confirmPassword visibility', () => {
       component.changeMode('registro');
+      component.verificarDniForm.setValue({ dni_cuit: '35123456' });
+      component.onVerificarDniSubmit();
       fixture.detectChanges();
 
       expect(component.showRegisterPassword()).toBe(false);
@@ -141,6 +160,8 @@ describe('AutenticacionComponent', () => {
 
     it('should display minlength error when password is too short in register form', () => {
       component.changeMode('registro');
+      component.verificarDniForm.setValue({ dni_cuit: '35123456' });
+      component.onVerificarDniSubmit();
       fixture.detectChanges();
 
       const passCtrl = component.registroForm.get('password');
@@ -176,6 +197,8 @@ describe('AutenticacionComponent', () => {
       );
 
       component.changeMode('registro');
+      component.verificarDniForm.setValue({ dni_cuit: '35123456' });
+      component.onVerificarDniSubmit();
       component.registroForm.setValue({
         nombre: 'Juan',
         apellido: 'Perez',
@@ -190,6 +213,44 @@ describe('AutenticacionComponent', () => {
       expect(component.errorMessage()).toBe(
         'Ya existe un usuario registrado con este correo electrónico.',
       );
+    });
+
+    it('should show error and stay on DNI step when DNI is not preloaded by admin (TK254)', () => {
+      mockAuthService.verificarDni.mockReturnValue(
+        throwError(() => ({
+          error: { error: 'No encontramos un cliente registrado con ese DNI/CUIT.' },
+        }))
+      );
+
+      component.changeMode('registro');
+      component.verificarDniForm.setValue({ dni_cuit: '99888777' });
+      component.onVerificarDniSubmit();
+      fixture.detectChanges();
+
+      expect(component.registroStep()).toBe('dni');
+      expect(component.clienteVerificado()).toBeNull();
+      expect(component.errorMessage()).toContain('No encontramos un cliente registrado');
+    });
+
+    it('should switch to google-dni mode and complete Google login when DNI is submitted (TK254)', () => {
+      const router = TestBed.inject(Router);
+      const navigateSpy = vi.spyOn(router, 'navigate').mockResolvedValue(true);
+      mockAuthService.completarGoogleConDni.mockReturnValue(
+        of({ access: 'mock-access', refresh: 'mock-refresh' })
+      );
+
+      mockAuthService.pendingGoogleDniSignal.set({
+        email: 'laura@gmail.com',
+        idToken: 'google-id-token-123',
+      });
+      fixture.detectChanges();
+
+      expect(component.mode()).toBe('google-dni');
+      component.googleDniForm.setValue({ dni_cuit: '35123456' });
+      component.onGoogleDniSubmit();
+
+      expect(mockAuthService.completarGoogleConDni).toHaveBeenCalledWith('35123456');
+      expect(navigateSpy).toHaveBeenCalledWith(['/portal-cliente']);
     });
 
     it('should submit reset password confirmation and transition to login on success (TK194)', () => {
