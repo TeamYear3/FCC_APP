@@ -159,6 +159,25 @@ class PasswordResetConfirmView(APIView):
         )
 
 
+class GoogleAuthConfigView(APIView):
+    """
+    Expone de forma segura el Google OAuth Client ID (dato público) configurado en el entorno
+    para que el frontend no dependa de valores hardcodeados.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request, *args, **kwargs):
+        client_id = (getattr(settings, "GOOGLE_CLIENT_ID", "") or "").strip()
+        return Response(
+            {
+                "client_id": client_id,
+                "configured": bool(client_id),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class GoogleAuthView(APIView):
     permission_classes = [AllowAny]
 
@@ -218,6 +237,8 @@ class GoogleAuthView(APIView):
         refresh = RefreshToken.for_user(user)
         refresh["rol"] = user.rol
         refresh["email"] = user.email
+        refresh["nombre"] = user.nombre
+        refresh["apellido"] = user.apellido
 
         return Response({
             "access": str(refresh.access_token),
@@ -244,6 +265,8 @@ class VincularGoogleView(APIView):
         refresh = RefreshToken.for_user(user)
         refresh["rol"] = user.rol
         refresh["email"] = user.email
+        refresh["nombre"] = user.nombre
+        refresh["apellido"] = user.apellido
 
         return Response({
             "detail": "Cuenta vinculada exitosamente con Google.",
