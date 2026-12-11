@@ -15,6 +15,7 @@ from .models import PasswordResetToken
 from django.contrib.auth.tokens import default_token_generator
 from django.utils.http import urlsafe_base64_encode
 from django.utils.encoding import force_bytes
+from django.db import transaction
 from rest_framework_simplejwt.views import TokenObtainPairView
 from .serializers import (
     GoogleAuthSerializer,
@@ -23,6 +24,8 @@ from .serializers import (
     PasswordResetConfirmSerializer,
     CustomTokenObtainPairSerializer,
     RegistroUsuarioSerializer,
+    VerificarDniSerializer,
+    enmascarar_email,
     PasswordResetSerializer,
     PerfilUsuarioSerializer,
     ActualizarPerfilSerializer,
@@ -159,6 +162,55 @@ class PasswordResetConfirmView(APIView):
         )
 
 
+class VerificarDniView(APIView):
+    """
+    TK254: Verifica si un DNI o CUIT pertenece a un cliente precargado por el Administrador
+    que aún no tiene cuenta de usuario activa en el portal.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        serializer = VerificarDniSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        from clientes.models import Cliente
+
+        dni_cuit = serializer.validated_data["dni_cuit"]
+        cliente = Cliente.objects.filter(dni_cuit=dni_cuit).first()
+
+        if not cliente:
+            return Response(
+                {
+                    "error": "No encontramos un cliente registrado con ese DNI/CUIT. Para crear tu cuenta, primero debés estar dado de alta en el taller.",
+                    "code": "client_not_found",
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if cliente.usuario_id is not None:
+            return Response(
+                {
+                    "error": "Este DNI/CUIT ya posee una cuenta activa. Iniciá sesión o recuperá tu contraseña.",
+                    "code": "already_registered",
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response(
+            {
+                "dni_cuit": cliente.dni_cuit,
+                "tipo_documento": cliente.tipo_documento,
+                "nombre": cliente.nombre,
+                "apellido": cliente.apellido,
+                "tiene_email_precargado": bool(cliente.email),
+                "email_enmascarado": enmascarar_email(cliente.email) if cliente.email else "",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class GoogleAuthConfigView(APIView):
     """
     Expone de forma segura el Google OAuth Client ID (dato público) configurado en el entorno
@@ -188,10 +240,17 @@ class GoogleAuthView(APIView):
 
         # Payload validado
         idinfo = serializer.validated_data["id_token"]
-        email = idinfo.get("email")
+        dni_cuit = serializer.validated_data.get("dni_cuit")
+        email = (idinfo.get("email") or "").strip().lower()
         if not email:
             return Response(
                 {"error": "El token de Google no contiene un correo electrónico válido."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if idinfo.get("email_verified") is False:
+            return Response(
+                {"error": "La cuenta de Google no tiene un correo electrónico verificado."},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
@@ -221,17 +280,78 @@ class GoogleAuthView(APIView):
                 user.save()
 
         except Usuario.DoesNotExist:
-            # Crear nuevo usuario OAuth con rol "cliente", google_id y password inutilizable
-            user = Usuario.objects.create_user(
-                email=email,
-                nombre=nombre,
-                apellido=apellido,
-                password=None,
-                rol="cliente",
-                google_id=google_sub or None
-            )
-            from .signals import vincular_o_crear_cliente_usuario
-            vincular_o_crear_cliente_usuario(user, crear_si_no_existe=True)
+            from clientes.models import Cliente
+
+            if dni_cuit:
+                cliente = Cliente.objects.filter(dni_cuit=dni_cuit).first()
+                if not cliente:
+                    return Response(
+                        {
+                            "error": "No encontramos un cliente registrado con ese DNI/CUIT en el taller.",
+                            "code": "client_not_found",
+                        },
+                        status=status.HTTP_404_NOT_FOUND,
+                    )
+                if cliente.usuario_id is not None:
+                    return Response(
+                        {
+                            "error": "Este DNI/CUIT ya posee una cuenta activa. Iniciá sesión con tu cuenta registrada.",
+                            "code": "already_registered",
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if cliente.email and cliente.email.strip().lower() != email:
+                    return Response(
+                        {
+                            "error": "El correo de Google no coincide con el correo registrado en tu ficha del taller.",
+                            "code": "email_mismatch",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+            else:
+                cliente = Cliente.objects.filter(
+                    email__iexact=email,
+                    usuario__isnull=True,
+                ).first()
+                if not cliente:
+                    return Response(
+                        {
+                            "error": "No encontramos una ficha de cliente asociada a este correo. Ingresá tu DNI o CUIT para verificar si estás registrado en el taller.",
+                            "code": "dni_verification_required",
+                            "email": email,
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+            with transaction.atomic():
+                cliente_locked = Cliente.objects.select_for_update().get(pk=cliente.pk)
+                if cliente_locked.usuario_id is not None:
+                    return Response(
+                        {
+                            "error": "Este DNI/CUIT ya posee una cuenta activa.",
+                            "code": "already_registered",
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                user = Usuario.objects.create_user(
+                    email=email,
+                    nombre=(cliente_locked.nombre or nombre).strip(),
+                    apellido=(cliente_locked.apellido or apellido).strip(),
+                    password=None,
+                    rol="cliente",
+                    google_id=google_sub or None,
+                )
+
+                campos_actualizados = []
+                if cliente_locked.usuario_id != user.id:
+                    cliente_locked.usuario = user
+                    campos_actualizados.append("usuario")
+                if not cliente_locked.email:
+                    cliente_locked.email = email
+                    campos_actualizados.append("email")
+                if campos_actualizados:
+                    cliente_locked.save(update_fields=campos_actualizados)
 
         # Generar JWT locales con claims personalizados para el Frontend
         refresh = RefreshToken.for_user(user)

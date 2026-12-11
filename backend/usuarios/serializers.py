@@ -1,10 +1,55 @@
+import re
+from django.db import transaction
 from rest_framework import serializers
 from google.oauth2 import id_token
 from google.auth.transport import requests
 from django.conf import settings
 
+
+def normalizar_dni_cuit(raw_value: str) -> str:
+    """
+    Normaliza DNI (7 u 8 dígitos numéricos) o CUIT (11 dígitos en formato XX-XXXXXXXX-X)
+    con el mismo criterio que ClienteSerializer.
+    """
+    digitos = re.sub(r"\D", "", (raw_value or "").strip())
+    if len(digitos) in (7, 8):
+        return digitos
+    if len(digitos) == 11:
+        return f"{digitos[:2]}-{digitos[2:10]}-{digitos[10]}"
+    raise serializers.ValidationError(
+        "Ingresá un DNI válido (7 a 8 dígitos) o un CUIT válido (11 dígitos)."
+    )
+
+
+def enmascarar_email(email: str) -> str:
+    """
+    Enmascara un correo electrónico (ej. ju***z@gmail.com) para confirmación mínima de identidad.
+    """
+    if not email or "@" not in email:
+        return ""
+    local, dominio = email.strip().split("@", 1)
+    if len(local) <= 2:
+        local_enmascarado = f"{local[0]}***" if local else "***"
+    else:
+        local_enmascarado = f"{local[:2]}***{local[-1]}"
+    return f"{local_enmascarado}@{dominio}"
+
+
+class VerificarDniSerializer(serializers.Serializer):
+    dni_cuit = serializers.CharField(required=True)
+
+    def validate_dni_cuit(self, value):
+        return normalizar_dni_cuit(value)
+
+
 class GoogleAuthSerializer(serializers.Serializer):
     id_token = serializers.CharField(required=True)
+    dni_cuit = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+    def validate_dni_cuit(self, value):
+        if value is None or not str(value).strip():
+            return None
+        return normalizar_dni_cuit(str(value))
 
     def validate_id_token(self, value):
         try:
@@ -89,23 +134,80 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         return data
 
 
-class RegistroUsuarioSerializer(serializers.ModelSerializer):
+class RegistroUsuarioSerializer(serializers.Serializer):
+    dni_cuit = serializers.CharField(required=True, write_only=True)
+    email = serializers.EmailField(required=True)
+    nombre = serializers.CharField(required=False, allow_blank=True, max_length=150)
+    apellido = serializers.CharField(required=False, allow_blank=True, max_length=150)
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
 
-    class Meta:
-        model = Usuario
-        fields = ("email", "nombre", "apellido", "password")
+    def validate_dni_cuit(self, value):
+        return normalizar_dni_cuit(value)
+
+    def validate(self, attrs):
+        from clientes.models import Cliente
+
+        dni_cuit = attrs["dni_cuit"]
+        email = attrs["email"].strip().lower()
+
+        cliente = Cliente.objects.filter(dni_cuit=dni_cuit).first()
+        if not cliente:
+            raise serializers.ValidationError({
+                "dni_cuit": "No encontramos un cliente precargado por el taller con este DNI/CUIT."
+            })
+
+        if cliente.usuario_id is not None:
+            raise serializers.ValidationError({
+                "dni_cuit": "Este DNI/CUIT ya posee una cuenta activa. Iniciá sesión o recuperá tu contraseña."
+            })
+
+        if Usuario.objects.filter(email__iexact=email).exists():
+            raise serializers.ValidationError({
+                "email": "Ya existe un usuario registrado con este correo electrónico."
+            })
+
+        if cliente.email and cliente.email.strip().lower() != email:
+            raise serializers.ValidationError({
+                "email": "El correo ingresado no coincide con el correo registrado en tu ficha del taller."
+            })
+
+        attrs["email"] = email
+        attrs["cliente"] = cliente
+        return attrs
 
     def create(self, validated_data):
-        user = Usuario.objects.create_user(
-            email=validated_data["email"],
-            nombre=validated_data["nombre"],
-            apellido=validated_data["apellido"],
-            password=validated_data["password"],
-            rol="cliente",
-        )
-        from .signals import vincular_o_crear_cliente_usuario
-        vincular_o_crear_cliente_usuario(user, crear_si_no_existe=True)
+        from clientes.models import Cliente
+
+        cliente_ref = validated_data["cliente"]
+        email = validated_data["email"]
+        nombre_final = (cliente_ref.nombre or validated_data.get("nombre") or "").strip()
+        apellido_final = (cliente_ref.apellido or validated_data.get("apellido") or "").strip()
+
+        with transaction.atomic():
+            cliente = Cliente.objects.select_for_update().get(pk=cliente_ref.pk)
+            if cliente.usuario_id is not None:
+                raise serializers.ValidationError({
+                    "dni_cuit": "Este DNI/CUIT ya posee una cuenta activa."
+                })
+
+            user = Usuario.objects.create_user(
+                email=email,
+                nombre=nombre_final,
+                apellido=apellido_final,
+                password=validated_data["password"],
+                rol="cliente",
+            )
+
+            campos_actualizados = []
+            if cliente.usuario_id != user.id:
+                cliente.usuario = user
+                campos_actualizados.append("usuario")
+            if not cliente.email:
+                cliente.email = email
+                campos_actualizados.append("email")
+            if campos_actualizados:
+                cliente.save(update_fields=campos_actualizados)
+
         return user
 
 

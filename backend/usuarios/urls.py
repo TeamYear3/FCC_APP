@@ -1,6 +1,7 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
 from .views import (
+    VerificarDniView,
     GoogleAuthConfigView,
     GoogleAuthView,
     VincularGoogleView,
@@ -17,6 +18,7 @@ from .views import (
 )
 
 urlpatterns = [
+    path("auth/verificar-dni/", VerificarDniView.as_view(), name="verificar-dni"),
     path("auth/google/config/", GoogleAuthConfigView.as_view(), name="google-auth-config"),
     path("auth/google/", GoogleAuthView.as_view(), name="google-auth"),
     path("auth/vincular-google/", VincularGoogleView.as_view(), name="vincular-google"),
