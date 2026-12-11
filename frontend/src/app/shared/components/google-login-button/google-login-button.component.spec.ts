@@ -14,7 +14,7 @@ describe('GoogleLoginButtonComponent', () => {
   beforeEach(async () => {
     TestBed.resetTestingModule();
     mockAuthService = {
-      renderButton: vi.fn(),
+      renderButton: vi.fn().mockResolvedValue(true),
     };
 
     await TestBed.configureTestingModule({
@@ -49,12 +49,32 @@ describe('GoogleLoginButtonComponent', () => {
     expect(emitSpy).not.toHaveBeenCalled();
   });
 
-  it('should call authService.renderButton when useNativeButton is true', async () => {
-    component.useNativeButton = true;
+  it('should preserve the same DOM container when useNativeButton renders successfully (TK253)', async () => {
+    const containerBefore = component.googleButtonContainer?.nativeElement;
+    fixture.componentRef.setInput('useNativeButton', true);
+    fixture.detectChanges();
     component.ngOnInit();
 
     await new Promise((resolve) => setTimeout(resolve, 80));
-    expect(mockAuthService.renderButton).toHaveBeenCalled();
+    fixture.detectChanges();
+
+    expect(mockAuthService.renderButton).toHaveBeenCalledWith(containerBefore, expect.any(Object));
+    expect(component.isNativeRendered()).toBe(true);
+    expect(component.googleButtonContainer?.nativeElement).toBe(containerBefore);
+    expect(fixture.debugElement.query(By.css('button'))).toBeNull();
+  });
+
+  it('should keep fallback button visible when renderButton resolves false (TK253)', async () => {
+    mockAuthService.renderButton.mockResolvedValue(false);
+    fixture.componentRef.setInput('useNativeButton', true);
+    fixture.detectChanges();
+    component.ngOnInit();
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    fixture.detectChanges();
+
+    expect(component.isNativeRendered()).toBe(false);
+    expect(fixture.debugElement.query(By.css('button'))).not.toBeNull();
   });
 });
 

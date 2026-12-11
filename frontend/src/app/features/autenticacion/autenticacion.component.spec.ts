@@ -12,6 +12,7 @@ describe('AutenticacionComponent', () => {
   let mockAuthService: {
     initializeGoogleAuth: unknown;
     loginWithGoogle: unknown;
+    renderButton: ReturnType<typeof vi.fn>;
     idToken$: unknown;
     authErrorSignal: unknown;
     login: ReturnType<typeof vi.fn>;
@@ -27,6 +28,7 @@ describe('AutenticacionComponent', () => {
     mockAuthService = {
       initializeGoogleAuth: vi.fn().mockResolvedValue(undefined),
       loginWithGoogle: vi.fn(),
+      renderButton: vi.fn().mockResolvedValue(true),
       idToken$: of('mock-id-token'),
       authErrorSignal: signal<string | null>(null),
       login: vi.fn(),
