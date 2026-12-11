@@ -152,8 +152,8 @@ describe('AuthService', () => {
     expect(routerSpy.navigate).toHaveBeenCalledWith(['/autenticacion']);
   });
 
-  describe('Google Auth SDK Initialization (TK135)', () => {
-    it('should initialize Google GIS client with client_id when window.google is present', async () => {
+  describe('Google Auth SDK Initialization (TK135 / TK253)', () => {
+    it('should initialize Google GIS client using client_id fetched from backend config when environment is empty', async () => {
       const initializeSpy = vi.fn();
       (window as any).google = {
         accounts: {
@@ -167,11 +167,21 @@ describe('AuthService', () => {
         }
       };
 
-      await service.initializeGoogleAuth();
+      const initPromise = service.initializeGoogleAuth();
+      await Promise.resolve();
+
+      const configReq = httpTestingController.expectOne(`${environment.apiUrl}/auth/google/config/`);
+      expect(configReq.request.method).toBe('GET');
+      configReq.flush({
+        client_id: '123456-test.apps.googleusercontent.com',
+        configured: true
+      });
+
+      await initPromise;
 
       expect(initializeSpy).toHaveBeenCalledWith(
         expect.objectContaining({
-          client_id: expect.any(String),
+          client_id: '123456-test.apps.googleusercontent.com',
           auto_select: false,
           cancel_on_tap_outside: true
         })
@@ -195,7 +205,13 @@ describe('AuthService', () => {
         }
       };
 
-      await service.initializeGoogleAuth();
+      const initPromise = service.initializeGoogleAuth();
+      await Promise.resolve();
+
+      const configReq = httpTestingController.expectOne(`${environment.apiUrl}/auth/google/config/`);
+      configReq.flush({ client_id: '', configured: false });
+
+      await initPromise;
 
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Google Client ID no configurado'));
       expect(service.isSdkInitialized()).toBe(false);
@@ -206,6 +222,8 @@ describe('AuthService', () => {
     });
 
     it('should not re-initialize Google GIS SDK when initializeGoogleAuth is called multiple times (TK136)', async () => {
+      const originalClientId = environment.googleClientId;
+      (environment as any).googleClientId = 'env-client-id.apps.googleusercontent.com';
       const initializeSpy = vi.fn();
       (window as any).google = {
         accounts: {
@@ -226,10 +244,11 @@ describe('AuthService', () => {
       await service.initializeGoogleAuth();
       expect(initializeSpy).toHaveBeenCalledTimes(1);
 
+      (environment as any).googleClientId = originalClientId;
       delete (window as any).google;
     });
 
-    it('should call renderButton on Google SDK with element and options (TK136)', () => {
+    it('should call renderButton on Google SDK with element and options and return true (TK136 / TK253)', async () => {
       const renderButtonSpy = vi.fn();
       (window as any).google = {
         accounts: {
@@ -245,11 +264,49 @@ describe('AuthService', () => {
 
       service.isSdkInitialized.set(true);
       const dummyDiv = document.createElement('div');
-      service.renderButton(dummyDiv, { theme: 'outline', size: 'large' });
+      const rendered = await service.renderButton(dummyDiv, { theme: 'filled_black', size: 'large' });
 
-      expect(renderButtonSpy).toHaveBeenCalledWith(dummyDiv, { theme: 'outline', size: 'large' });
+      expect(rendered).toBe(true);
+      expect(renderButtonSpy).toHaveBeenCalledWith(dummyDiv, { theme: 'filled_black', size: 'large' });
 
       delete (window as any).google;
+    });
+
+    it('should expose user-facing error when Google prompt is suppressed (TK253)', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      (window as any).google = {
+        accounts: {
+          id: {
+            initialize: vi.fn(),
+            prompt: (cb: (n: any) => void) =>
+              cb({
+                isNotDisplayed: () => true,
+                isSkippedMoment: () => false,
+                getNotDisplayedReason: () => 'suppressed_by_user'
+              }),
+            renderButton: vi.fn(),
+            disableAutoSelect: vi.fn(),
+            revoke: vi.fn()
+          }
+        }
+      };
+
+      service.isSdkInitialized.set(true);
+      service.loginWithGoogle();
+
+      expect(service.authErrorSignal()).toContain('No se pudo abrir la ventana de Google');
+      warnSpy.mockRestore();
+      delete (window as any).google;
+    });
+
+    it('should navigate admin users to /admin/dashboard after Google login (TK253)', () => {
+      const adminJwt = generateMockJwt({ sub: '1', email: 'admin@fcc.com', rol: 'admin' });
+      service.handleCredentialResponse({ credential: 'google-id-token-admin' });
+
+      const req = httpTestingController.expectOne(`${environment.apiUrl}/auth/google/`);
+      req.flush({ access: adminJwt, refresh: 'refresh-admin' });
+
+      expect(routerSpy.navigate).toHaveBeenCalledWith(['/admin/dashboard']);
     });
 
     it('should link Google account with password credentials and persist returned tokens (TK137)', () => {

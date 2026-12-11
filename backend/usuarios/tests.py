@@ -187,6 +187,32 @@ class GoogleAuthViewTest(APITestCase):
         self.assertIn("access", response.data)
         self.assertIn("refresh", response.data)
 
+        from rest_framework_simplejwt.tokens import AccessToken
+        access_payload = AccessToken(response.data["access"])
+        self.assertEqual(access_payload["rol"], "cliente")
+        self.assertEqual(access_payload["email"], "vinculado@ejemplo.com")
+        self.assertEqual(access_payload["nombre"], "Vinculado")
+        self.assertEqual(access_payload["apellido"], "User")
+
+
+class GoogleAuthConfigViewTest(APITestCase):
+    def setUp(self):
+        self.url = reverse('google-auth-config')
+
+    def test_retorna_client_id_configurado(self):
+        with self.settings(GOOGLE_CLIENT_ID="123456-test.apps.googleusercontent.com"):
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["client_id"], "123456-test.apps.googleusercontent.com")
+        self.assertTrue(response.data["configured"])
+
+    def test_retorna_no_configurado_cuando_vacio(self):
+        with self.settings(GOOGLE_CLIENT_ID=""):
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["client_id"], "")
+        self.assertFalse(response.data["configured"])
+
 
 class VincularGoogleViewTest(APITestCase):
     def setUp(self):
