@@ -33,6 +33,20 @@ export interface GooglePromptNotification {
   getNotDisplayedReason: () => string;
 }
 
+export interface VerificarDniResponse {
+  dni_cuit: string;
+  tipo_documento: 'DNI' | 'CUIT';
+  nombre: string;
+  apellido: string;
+  tiene_email_precargado: boolean;
+  email_enmascarado: string;
+}
+
+export interface PendingGoogleDniVerification {
+  email: string;
+  idToken: string;
+}
+
 export interface PerfilUsuarioResponse {
   id: string;
   email: string;
@@ -68,6 +82,7 @@ export class AuthService {
   readonly isSdkInitialized = signal<boolean>(false);
   readonly userRoleSignal = signal<'admin' | 'tecnico' | 'cliente' | null>(this.extractRoleFromToken(this.getStoredToken()));
   readonly authErrorSignal = signal<string | null>(null);
+  readonly pendingGoogleDniSignal = signal<PendingGoogleDniVerification | null>(null);
 
   private readonly http = inject(HttpClient);
   private readonly router = inject(Router);
@@ -310,10 +325,62 @@ export class AuthService {
   }
 
   /**
-   * Registro tradicional para nuevos clientes.
+   * Verifica si un DNI o CUIT corresponde a un cliente precargado por el taller sin cuenta activa (TK254).
    */
-  registro(nombre: string, apellido: string, email: string, password: string): Observable<any> {
-    return this.http.post<any>(`${environment.apiUrl}/auth/registro/`, { nombre, apellido, email, password });
+  verificarDni(dniCuit: string): Observable<VerificarDniResponse> {
+    return this.http.post<VerificarDniResponse>(`${environment.apiUrl}/auth/verificar-dni/`, {
+      dni_cuit: dniCuit,
+    });
+  }
+
+  /**
+   * Registro controlado para clientes precargados por el administrador validados por DNI/CUIT (TK254).
+   */
+  registro(
+    dniCuit: string,
+    nombre: string,
+    apellido: string,
+    email: string,
+    password: string
+  ): Observable<any> {
+    return this.http.post<any>(`${environment.apiUrl}/auth/registro/`, {
+      dni_cuit: dniCuit,
+      nombre,
+      apellido,
+      email,
+      password,
+    });
+  }
+
+  /**
+   * Completa el primer acceso con Google OAuth vinculando la cuenta al cliente precargado por DNI/CUIT (TK254).
+   */
+  completarGoogleConDni(dniCuit: string): Observable<{ access: string; refresh: string }> {
+    const pending = this.pendingGoogleDniSignal();
+    const idToken = pending?.idToken || '';
+    return this.http
+      .post<{ access: string; refresh: string }>(`${environment.apiUrl}/auth/google/`, {
+        id_token: idToken,
+        dni_cuit: dniCuit,
+      })
+      .pipe(
+        tap((res) => {
+          this.pendingGoogleDniSignal.set(null);
+          this.authErrorSignal.set(null);
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('fcc_refresh_token', res.refresh);
+          }
+          this.setToken(res.access);
+        })
+      );
+  }
+
+  /**
+   * Cancela el flujo pendiente de verificación de DNI para Google OAuth.
+   */
+  cancelarGoogleDni(): void {
+    this.pendingGoogleDniSignal.set(null);
+    this.authErrorSignal.set(null);
   }
 
   /**
@@ -378,6 +445,7 @@ export class AuthService {
    */
   private prepareTokenForServer(token: string): void {
     this.authErrorSignal.set(null);
+    this.pendingGoogleDniSignal.set(null);
     this.http.post<{ access: string; refresh: string }>(`${environment.apiUrl}/auth/google/`, { id_token: token })
       .subscribe({
         next: (res) => {
@@ -396,6 +464,17 @@ export class AuthService {
         },
         error: (err) => {
           console.error('Error al verificar credencial en el servidor Backend:', err);
+          if (err.error?.code === 'dni_verification_required') {
+            this.pendingGoogleDniSignal.set({
+              email: err.error?.email || '',
+              idToken: token,
+            });
+            this.authErrorSignal.set(
+              err.error?.error ||
+                'Ingresá tu DNI o CUIT para verificar si estás registrado como cliente del taller.'
+            );
+            return;
+          }
           const msg = err.error?.error || err.error?.detail || 'Error al conectar con el servidor backend.';
           this.authErrorSignal.set(msg);
         }

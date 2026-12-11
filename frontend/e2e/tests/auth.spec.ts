@@ -42,14 +42,29 @@ test.describe('AUT-E2E-03: Flujo Crítico 1 - Autenticación Completa y Gestión
     });
   });
 
-  test.describe('Módulo 1: Ingreso y Registro (HU-001)', () => {
+  test.describe('Módulo 1: Ingreso y Registro (HU-001 / TK254)', () => {
 
-    test('TEST-REG-001: Registro exitoso de nuevo cliente con redirección a login', async ({ page, loginPage }) => {
+    test('TEST-REG-001: Registro exitoso de cliente precargado validado por DNI con redirección a login', async ({ page, loginPage }) => {
       /**
-       * HU: HU-001 - Registro de Cliente
-       * TC: TEST-REG-001 - Registro exitoso con credenciales válidas
+       * HU: HU-001 - Registro de Cliente Controlado por DNI (TK254)
+       * TC: TEST-REG-001 - Verificación de DNI precargado y registro exitoso
        * Capa: UI / E2E con intercepción de API REST
        */
+      await page.route('**/api/auth/verificar-dni/', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            dni_cuit: '35123456',
+            tipo_documento: 'DNI',
+            nombre: 'Carlos',
+            apellido: 'Gómez',
+            tiene_email_precargado: true,
+            email_enmascarado: 'ca***z@taller.com',
+          })
+        });
+      });
+
       await page.route('**/api/auth/registro/', async (route) => {
         await route.fulfill({
           status: 201,
@@ -65,12 +80,16 @@ test.describe('AUT-E2E-03: Flujo Crítico 1 - Autenticación Completa y Gestión
         });
       });
 
-      // 1. Navegar a autenticación y cambiar a formulario de registro
+      // 1. Navegar a autenticación y cambiar a formulario de registro (Paso 1: DNI)
       await loginPage.navigate();
       await loginPage.irARegistro();
+      await expect(loginPage.verifyDniForm).toBeVisible();
+
+      // 2. Verificar DNI precargado y avanzar al Paso 2
+      await loginPage.verificarDniRegistro('35123456');
       await expect(loginPage.registerForm).toBeVisible();
 
-      // 2. Completar formulario con datos válidos y enviar
+      // 3. Completar correo y contraseñas válidas y enviar
       await loginPage.registrarCliente({
         nombre: 'Carlos',
         apellido: 'Gómez',
@@ -79,26 +98,40 @@ test.describe('AUT-E2E-03: Flujo Crítico 1 - Autenticación Completa y Gestión
         confirmPassword: 'Password1234!'
       });
 
-      // 3. Verificar feedback visual de éxito y retorno a modo login
+      // 4. Verificar feedback visual de éxito y retorno a modo login
       await expect(loginPage.successMessage).toBeVisible();
       await expect(loginPage.successMessage).toContainText(/Registro exitoso/i);
       await expect(loginPage.submitButton).toBeVisible();
     });
 
-    test('TEST-REG-002: Validación reactiva de contraseñas desiguales (mismatch)', async ({ loginPage }) => {
+    test('TEST-REG-002: Validación reactiva de contraseñas desiguales (mismatch)', async ({ page, loginPage }) => {
       /**
        * HU: HU-001 - Registro de Cliente
        * TC: TEST-REG-002 - Validación de contraseñas desiguales
        * Capa: UI / E2E reactiva en cliente Angular
        */
-      // 1. Navegar y acceder a registro
+      await page.route('**/api/auth/verificar-dni/', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            dni_cuit: '38111222',
+            tipo_documento: 'DNI',
+            nombre: 'Ana',
+            apellido: 'Martínez',
+            tiene_email_precargado: false,
+            email_enmascarado: '',
+          })
+        });
+      });
+
+      // 1. Navegar, acceder a registro y validar DNI
       await loginPage.navigate();
       await loginPage.irARegistro();
+      await loginPage.verificarDniRegistro('38111222');
 
       // 2. Completar campos con contraseñas que no coinciden
       await loginPage.completarFormularioRegistro({
-        nombre: 'Ana',
-        apellido: 'Martínez',
         email: 'ana.martinez@ejemplo.com',
         password: 'PasswordSeguro1',
         confirmPassword: 'PasswordDistinto2'
@@ -113,15 +146,31 @@ test.describe('AUT-E2E-03: Flujo Crítico 1 - Autenticación Completa y Gestión
       await expect(loginPage.registerSubmitButton).toBeDisabled();
     });
 
-    test('TEST-REG-004: Validación de formato de correo ante evento blur', async ({ loginPage }) => {
+    test('TEST-REG-004: Validación de formato de correo ante evento blur', async ({ page, loginPage }) => {
       /**
        * HU: HU-001 - Registro de Cliente
        * TC: TEST-REG-004 - Formato de email inválido
        * Capa: UI / E2E validación de controles reactivos
        */
-      // 1. Navegar y acceder a registro
+      await page.route('**/api/auth/verificar-dni/', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            dni_cuit: '38111222',
+            tipo_documento: 'DNI',
+            nombre: 'Ana',
+            apellido: 'Martínez',
+            tiene_email_precargado: false,
+            email_enmascarado: '',
+          })
+        });
+      });
+
+      // 1. Navegar, acceder a registro y validar DNI
       await loginPage.navigate();
       await loginPage.irARegistro();
+      await loginPage.verificarDniRegistro('38111222');
 
       // 2. Ingresar email con formato no válido y provocar blur
       await loginPage.registerEmailInput.fill('correo-sin-arroba-ni-dominio');

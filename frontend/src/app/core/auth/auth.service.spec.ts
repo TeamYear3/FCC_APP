@@ -309,6 +309,57 @@ describe('AuthService', () => {
       expect(routerSpy.navigate).toHaveBeenCalledWith(['/admin/dashboard']);
     });
 
+    it('should set pendingGoogleDniSignal when backend responds dni_verification_required (TK254)', () => {
+      service.handleCredentialResponse({ credential: 'google-id-token-new' });
+
+      const req = httpTestingController.expectOne(`${environment.apiUrl}/auth/google/`);
+      req.flush(
+        {
+          code: 'dni_verification_required',
+          email: 'nuevo@gmail.com',
+          error: 'Ingresá tu DNI o CUIT para verificar si estás registrado en el taller.'
+        },
+        { status: 403, statusText: 'Forbidden' }
+      );
+
+      expect(service.pendingGoogleDniSignal()).toEqual({
+        email: 'nuevo@gmail.com',
+        idToken: 'google-id-token-new'
+      });
+      expect(service.authErrorSignal()).toContain('DNI o CUIT');
+    });
+
+    it('should verify DNI via POST /api/auth/verificar-dni/ and complete Google login with DNI (TK254)', () => {
+      let dniRes: any = null;
+      service.verificarDni('35123456').subscribe(res => (dniRes = res));
+
+      const verifyReq = httpTestingController.expectOne(`${environment.apiUrl}/auth/verificar-dni/`);
+      expect(verifyReq.request.method).toBe('POST');
+      expect(verifyReq.request.body).toEqual({ dni_cuit: '35123456' });
+      verifyReq.flush({
+        dni_cuit: '35123456',
+        tipo_documento: 'DNI',
+        nombre: 'Laura',
+        apellido: 'Gómez',
+        tiene_email_precargado: false,
+        email_enmascarado: ''
+      });
+      expect(dniRes.nombre).toBe('Laura');
+
+      service.pendingGoogleDniSignal.set({ email: 'laura@gmail.com', idToken: 'id-tok-123' });
+      const clientJwt = generateMockJwt({ sub: '2', email: 'laura@gmail.com', rol: 'cliente' });
+      let googleDone = false;
+      service.completarGoogleConDni('35123456').subscribe(() => (googleDone = true));
+
+      const googleReq = httpTestingController.expectOne(`${environment.apiUrl}/auth/google/`);
+      expect(googleReq.request.body).toEqual({ id_token: 'id-tok-123', dni_cuit: '35123456' });
+      googleReq.flush({ access: clientJwt, refresh: 'refresh-client' });
+
+      expect(googleDone).toBe(true);
+      expect(service.pendingGoogleDniSignal()).toBeNull();
+      expect(service.isAuthenticated()).toBe(true);
+    });
+
     it('should link Google account with password credentials and persist returned tokens (TK137)', () => {
       const mockAccess = generateMockJwt({ sub: '123', email: 'vinculado@fcc.com', rol: 'admin' });
       const mockRefresh = 'mock-refresh-linked-456';

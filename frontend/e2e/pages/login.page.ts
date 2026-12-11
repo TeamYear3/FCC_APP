@@ -31,7 +31,10 @@ export class LoginPage extends BasePage {
   readonly emailFieldError: Locator;
   readonly passwordFieldError: Locator;
 
-  // Selectores para Formulario de Registro (TK228 - Módulo 1)
+  // Selectores para Formulario de Registro en 2 pasos (TK228 / TK254 - Módulo 1)
+  readonly verifyDniForm: Locator;
+  readonly registerDniInput: Locator;
+  readonly verifyDniSubmitButton: Locator;
   readonly registerForm: Locator;
   readonly registerNombreInput: Locator;
   readonly registerApellidoInput: Locator;
@@ -40,6 +43,9 @@ export class LoginPage extends BasePage {
   readonly registerConfirmPasswordInput: Locator;
   readonly registerSubmitButton: Locator;
   readonly registerMismatchError: Locator;
+  readonly googleDniForm: Locator;
+  readonly googleDniInput: Locator;
+  readonly googleDniSubmitButton: Locator;
 
   constructor(page: Page) {
     super(page);
@@ -60,6 +66,9 @@ export class LoginPage extends BasePage {
     this.passwordFieldError = page.getByTestId('login-password-error').or(page.locator('form[data-testid="login-form"] app-field-error').nth(1));
 
     // Inicialización de selectores de Registro estandarizados con testId unívocos
+    this.verifyDniForm = page.getByTestId('verify-dni-form');
+    this.registerDniInput = page.getByTestId('register-dni-input');
+    this.verifyDniSubmitButton = page.getByTestId('verify-dni-submit-button');
     this.registerForm = page.getByTestId('register-form');
     this.registerNombreInput = page.getByTestId('register-nombre-input');
     this.registerApellidoInput = page.getByTestId('register-apellido-input');
@@ -68,6 +77,9 @@ export class LoginPage extends BasePage {
     this.registerConfirmPasswordInput = page.getByTestId('register-confirm-password-input');
     this.registerSubmitButton = page.getByTestId('register-submit-button');
     this.registerMismatchError = page.getByTestId('register-mismatch-error');
+    this.googleDniForm = page.getByTestId('google-dni-form');
+    this.googleDniInput = page.getByTestId('google-dni-input');
+    this.googleDniSubmitButton = page.getByTestId('google-dni-submit-button');
   }
 
   /**
@@ -79,15 +91,24 @@ export class LoginPage extends BasePage {
   }
 
   /**
-   * Cambia el modo a 'registro' mediante el enlace interactivo.
+   * Cambia el modo a 'registro' mediante el enlace interactivo (Paso 1: Verificación de DNI/CUIT).
    */
   async irARegistro(): Promise<void> {
     await this.registerLink.click();
+    await this.verifyDniSubmitButton.waitFor({ state: 'attached' });
+  }
+
+  /**
+   * Completa el Paso 1 del registro validando el DNI/CUIT del cliente precargado por el taller.
+   */
+  async verificarDniRegistro(dniCuit: string): Promise<void> {
+    await this.registerDniInput.fill(dniCuit);
+    await this.verifyDniSubmitButton.click();
     await this.registerSubmitButton.waitFor({ state: 'attached' });
   }
 
   /**
-   * Completa los campos del formulario de registro.
+   * Completa los campos editables del Paso 2 del formulario de registro.
    */
   async completarFormularioRegistro(datos: {
     nombre?: string;
@@ -96,12 +117,6 @@ export class LoginPage extends BasePage {
     password?: string;
     confirmPassword?: string;
   }): Promise<void> {
-    if (datos.nombre !== undefined) {
-      await this.registerNombreInput.fill(datos.nombre);
-    }
-    if (datos.apellido !== undefined) {
-      await this.registerApellidoInput.fill(datos.apellido);
-    }
     if (datos.email !== undefined) {
       await this.registerEmailInput.fill(datos.email);
     }
